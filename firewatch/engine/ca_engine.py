@@ -3,8 +3,9 @@
 A single CAEngine instance carries the mutable simulation state for one
 ensemble member. ``step()`` advances the whole building by one tick using the
 formulas from spec section 5; all grid operations are vectorized numpy (no
-per-cell Python loops — the only loops are over the 8 fixed Moore directions and
-over the small list of inter-floor connections).
+per-cell Python loops — the only loops are over the 8 fixed Moore directions,
+over the small list of inter-floor connections, and over the sprinkler heads of
+a floor while some are still closed).
 
 heat is a *cumulative risk indicator*, not a temperature: it has no natural
 decay and only ever decreases when a sprinkler cools a cell.
@@ -45,6 +46,67 @@ def _shift_mask(mask: np.ndarray, dx: int, dy: int) -> np.ndarray:
     x_dst0, x_dst1 = max(0, -dx), nx + min(0, -dx)
     y_dst0, y_dst1 = max(0, -dy), ny + min(0, -dy)
     out[x_dst0:x_dst1, y_dst0:y_dst1] = mask[x_src0:x_src1, y_src0:y_src1]
+    return out
+
+
+# Per-head coverage depends only on the floor's walls, the head position and the
+# radius, so it is cached across engine instances: an ensemble creates one
+# engine per run, and the sprinkler optimizer re-evaluates layouts that differ by
+# a single head. Keyed by (wall bytes, shape, radius) -> {(x, y): (xs, ys)}.
+_COVERAGE_CACHE: dict[tuple, dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]] = {}
+_COVERAGE_CACHE_MAX = 64
+
+
+def head_coverage(
+    passable: np.ndarray, x: int, y: int, radius: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return index arrays ``(xs, ys)`` of the cells a sprinkler head at ``(x, y)`` wets.
+
+    A cell is covered when it lies within Euclidean ``radius`` (in cells) of the
+    head AND can be reached from the head through passable cells without leaving
+    that disk — spray does not pass through walls. The head's own cell is always
+    covered, so ``radius=0`` covers exactly the head cell.
+    """
+    nx, ny = passable.shape
+    r = int(np.floor(radius))
+    x0, x1 = max(0, x - r), min(nx, x + r + 1)
+    y0, y1 = max(0, y - r), min(ny, y + r + 1)
+    gx, gy = np.meshgrid(np.arange(x0, x1), np.arange(y0, y1), indexing="ij")
+    allowed = ((gx - x) ** 2 + (gy - y) ** 2 <= radius * radius + 1e-9) & passable[x0:x1, y0:y1]
+    hx, hy = x - x0, y - y0
+    allowed[hx, hy] = True
+    reach = np.zeros_like(allowed)
+    reach[hx, hy] = True
+    for _ in range(2 * r + 1):  # enough flood steps to cover the whole window
+        grown = reach.copy()
+        for dx, dy in _ORTHOGONAL + _DIAGONAL:
+            grown |= _shift_mask(reach, dx, dy)
+        grown &= allowed
+        if np.array_equal(grown, reach):
+            break
+        reach = grown
+    xs, ys = np.nonzero(reach)
+    return xs + x0, ys + y0
+
+
+def _cached_head_coverages(
+    wall: np.ndarray, heads: np.ndarray, radius: float
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Coverage index arrays for every head in the boolean ``heads`` mask (cached)."""
+    key = (wall.tobytes(), wall.shape, float(radius))
+    per_head = _COVERAGE_CACHE.get(key)
+    if per_head is None:
+        if len(_COVERAGE_CACHE) >= _COVERAGE_CACHE_MAX:
+            _COVERAGE_CACHE.pop(next(iter(_COVERAGE_CACHE)))
+        per_head = _COVERAGE_CACHE[key] = {}
+    passable = ~wall
+    out = []
+    for x, y in zip(*np.nonzero(heads)):
+        pos = (int(x), int(y))
+        cov = per_head.get(pos)
+        if cov is None:
+            cov = per_head[pos] = head_coverage(passable, pos[0], pos[1], radius)
+        out.append(cov)
     return out
 
 
@@ -97,6 +159,24 @@ class CAEngine:
             self._sprinkler.append(floor.sprinkler)
             self._shutter.append(floor.shutter)
 
+        # Sprinkler heads: per-head coverage (static), which heads have opened,
+        # and the per-cell suppression factor (1.0 = unaffected; 1 - suppression
+        # inside the coverage of an open head) applied to heat emission and to
+        # ignition probability.
+        self._heads: list[list[tuple[np.ndarray, np.ndarray]]] = []
+        self._head_open: list[np.ndarray] = []
+        self._covered: list[np.ndarray] = []
+        self._suppress: list[np.ndarray] = []
+        for floor in building.floors:
+            heads = (
+                _cached_head_coverages(floor.wall, floor.sprinkler, parameters.sprinkler_radius)
+                if parameters.is_sprinkler_active() else []
+            )
+            self._heads.append(heads)
+            self._head_open.append(np.zeros(len(heads), dtype=bool))
+            self._covered.append(np.zeros(floor.get_grid_size(), dtype=bool))
+            self._suppress.append(np.ones(floor.get_grid_size(), dtype=np.float64))
+
         # Seed initial BURNING cells from the building's ignition points.
         for floor_idx, x, y in building.ignition_points:
             self.states[floor_idx][x, y] = int(CellState.BURNING)
@@ -107,15 +187,16 @@ class CAEngine:
 
         Sub-step order follows the design spec exactly:
         (1) same-floor heat → (2) inter-floor heat  [both in ``_propagate_heat``]
-        → (3) sprinkler cooling → (4) fire-shutter drop → (5) probabilistic
-        ignition → (6) burn-timer aging.
+        → (3) sprinkler activation + cooling → (4) fire-shutter drop →
+        (5) probabilistic ignition → (6) burn-timer aging.
 
         The shutter drop (4) runs *before* ignition (5): a shutter cell that
         reaches its trigger heat this tick becomes BLOCKED first, so it can no
         longer be an EMPTY ignition candidate and cannot ignite on the same tick.
+        Likewise a head opened in (3) already suppresses ignition in (5).
         """
         self._propagate_heat()
-        self._apply_sprinkler()
+        self._update_sprinklers()
         self._apply_shutter()
         self._determine_ignition()
         self._update_burning()
@@ -140,8 +221,12 @@ class CAEngine:
         burning_masks = [(s == int(CellState.BURNING)) for s in self.states]
 
         # Same-floor Moore-neighbor transfer (vectorized via directional shifts).
+        # A burning cell under an open sprinkler emits only its suppression
+        # factor's share of heat (sprinkler-controlled fire).
         for floor_idx, burning in enumerate(burning_masks):
             burning_f = burning.astype(np.float64)
+            if self._covered[floor_idx].any():
+                burning_f *= self._suppress[floor_idx]
             contrib = np.zeros_like(burning_f)
             for dx, dy in _ORTHOGONAL:
                 contrib += _shift_mask(burning_f, dx, dy)
@@ -181,15 +266,42 @@ class CAEngine:
                 weighted * self._multiplier[conn.floor_a][conn.x_a, conn.y_a]
             )
 
-    def _apply_sprinkler(self) -> None:
-        """Cool sprinkler cells (spec 5.2). No-op if sprinklers are inactive."""
+    def _update_sprinklers(self) -> None:
+        """Open heads that sense the fire, then cool their coverage (spec 5.2).
+
+        A closed head opens when any cell in its coverage has heat
+        ``>= sprinkler_activation_heat`` or is BURNING (ceiling-jet stand-in).
+        Heads never close again. Every cell covered by an open head is cooled by
+        ``sprinkler_cooling`` this tick; the same cells get the suppression
+        factor that ``_propagate_heat`` and ``_determine_ignition`` apply.
+
+        The only Python loop is over the (few) heads of a floor, like the loop
+        over inter-floor connections; per-cell work stays vectorized. No-op if
+        sprinklers are inactive.
+        """
         if not self.parameters.is_sprinkler_active():
             return
-        cooling = self.parameters.sprinkler_cooling
-        for floor_idx, mask in enumerate(self._sprinkler):
-            heat = self.heats[floor_idx]
-            np.subtract(heat, cooling, out=heat, where=mask)
-            np.clip(heat, 0.0, None, out=heat)
+        p = self.parameters
+        for floor_idx, heads in enumerate(self._heads):
+            if not heads:
+                continue
+            is_open = self._head_open[floor_idx]
+            if not is_open.all():
+                hot = (self.heats[floor_idx] >= p.sprinkler_activation_heat) | (
+                    self.states[floor_idx] == int(CellState.BURNING)
+                )
+                covered = self._covered[floor_idx]
+                suppress = self._suppress[floor_idx]
+                for i, (xs, ys) in enumerate(heads):
+                    if not is_open[i] and hot[xs, ys].any():
+                        is_open[i] = True
+                        covered[xs, ys] = True
+                        suppress[xs, ys] = 1.0 - p.sprinkler_suppression
+            covered = self._covered[floor_idx]
+            if covered.any():
+                heat = self.heats[floor_idx]
+                np.subtract(heat, p.sprinkler_cooling, out=heat, where=covered)
+                np.clip(heat, 0.0, None, out=heat)
 
     def _determine_ignition(self) -> None:
         """Probabilistically ignite EMPTY cells whose heat passed threshold (spec 5.3).
@@ -205,6 +317,8 @@ class CAEngine:
 
             frac = np.clip((heat - theta) / theta, 0.0, 1.0)
             p = self.BASE_IGNITION_PROB * m_mult * frac
+            if self._covered[floor_idx].any():
+                p = p * self._suppress[floor_idx]  # open sprinkler wets the cell
 
             candidate = (state == int(CellState.EMPTY)) & (heat >= theta)
             u = self.rng.random(state.shape)

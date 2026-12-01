@@ -199,7 +199,25 @@ class SimParameters:
 
     sprinkler_active: bool = True
     shutter_active: bool = True
+    # Sprinkler model (see CAEngine._update_sprinklers). A head opens once any
+    # cell within its coverage reaches ``sprinkler_activation_heat`` (or burns) —
+    # the CA stand-in for a ceiling jet reaching the head's bulb. From then on
+    # every cell in its coverage is cooled by ``sprinkler_cooling`` per tick, its
+    # ignition probability is cut by ``sprinkler_suppression`` and, if burning,
+    # it emits only ``1 - sprinkler_suppression`` of its normal heat (fire
+    # *control*, not instant extinguishment).
+    #
+    # ``sprinkler_radius`` is the horizontal coverage radius in CELLS. The
+    # default 2.3 matches the Korean code's maximum head-to-point horizontal
+    # distance for fire-resistant construction (NFTC 103: 2.3 m; 2.1 m otherwise)
+    # at the engine's 1 m cells. Callers using other cell sizes must rescale it.
+    #
+    # Setting radius=0, activation_heat=0 and suppression=0 reproduces the
+    # original model exactly: every head always on, cooling only its own cell.
     sprinkler_cooling: float = 1.0
+    sprinkler_radius: float = 2.3
+    sprinkler_activation_heat: float = 1.0
+    sprinkler_suppression: float = 0.8
     # Must stay BELOW the lowest passable ignition threshold (WOOD θ = 4.0). A
     # shutter cell sits on a ROOM (WOOD) cell, so if the trigger were ≥ θ there is
     # a heat window [θ, trigger) where the cell can ignite *before* the shutter

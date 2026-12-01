@@ -1,6 +1,7 @@
 """CAEngine tests: reproducibility, seed sensitivity, and wall blocking."""
 
 import numpy as np
+import pytest
 
 from firewatch.engine.ca_engine import CAEngine
 from firewatch.domain import Building, CellState, Floor, Material, SimParameters
@@ -217,3 +218,113 @@ def test_get_fire_map_marks_burning_and_burned():
     fire = engine.get_fire_map(0)
     assert fire.dtype == bool
     assert fire[7, 7]  # ignition cell is burning or burned
+
+
+# ---------------------------------------------------------------- sprinklers
+from firewatch.engine.ca_engine import head_coverage  # noqa: E402
+
+
+class _LegacySprinklerEngine(CAEngine):
+    """The original sprinkler model: every head always on, cooling only its cell."""
+
+    def _update_sprinklers(self):
+        if not self.parameters.is_sprinkler_active():
+            return
+        for floor_idx, mask in enumerate(self._sprinkler):
+            heat = self.heats[floor_idx]
+            np.subtract(heat, self.parameters.sprinkler_cooling, out=heat, where=mask)
+            np.clip(heat, 0.0, None, out=heat)
+
+
+def _sprinkler_building(heads, nx=15, ny=15, material=Material.TEXTILE, ignition=(1, 7)):
+    b = _single_floor_building(nx, ny, material, ignition)
+    for x, y in heads:
+        b.get_floor(0).set_sprinkler(x, y)
+    return b
+
+
+def test_head_coverage_is_a_disk_of_the_code_radius():
+    # Open floor, radius 2.3 cells (NFTC 2.3 m at 1 m cells): the 5x5 square
+    # minus its 4 corners = 21 cells, centred on the head.
+    xs, ys = head_coverage(np.ones((11, 11), dtype=bool), 5, 5, 2.3)
+    cells = set(zip(xs.tolist(), ys.tolist()))
+    assert len(cells) == 21
+    assert (5, 5) in cells and (7, 6) in cells and (7, 7) not in cells
+
+
+def test_head_coverage_does_not_pass_through_walls():
+    passable = np.ones((11, 11), dtype=bool)
+    passable[6, :] = False  # full-height wall right of the head
+    xs, ys = head_coverage(passable, 5, 5, 2.3)
+    assert (xs < 6).all()  # nothing on or beyond the wall is wetted
+
+
+def test_radius_zero_covers_only_the_head_cell():
+    xs, ys = head_coverage(np.ones((7, 7), dtype=bool), 3, 3, 0.0)
+    assert list(zip(xs.tolist(), ys.tolist())) == [(3, 3)]
+
+
+def test_sprinkler_off_ignores_installed_heads():
+    params = SimParameters(sprinkler_active=False, shutter_active=False)
+    with_heads = CAEngine(_sprinkler_building([(7, 7), (10, 7)]), params, seed=11)
+    without = CAEngine(_single_floor_building(ignition=(1, 7)), params, seed=11)
+    _run(with_heads, 25)
+    _run(without, 25)
+    assert np.array_equal(with_heads.states[0], without.states[0])
+    assert np.array_equal(with_heads.heats[0], without.heats[0])
+
+
+def test_legacy_parameters_reproduce_the_original_model():
+    # radius=0, activation=0, suppression=0 must be bit-identical to the old
+    # "always on, own cell only" sprinkler.
+    heads = [(x, y) for x in range(0, 15, 3) for y in range(0, 15, 3)]
+    params = SimParameters(
+        sprinkler_active=True, shutter_active=False, sprinkler_cooling=1.5,
+        sprinkler_radius=0.0, sprinkler_activation_heat=0.0, sprinkler_suppression=0.0,
+    )
+    new = CAEngine(_sprinkler_building(heads), params, seed=5)
+    old = _LegacySprinklerEngine(_sprinkler_building(heads), params, seed=5)
+    for _ in range(30):
+        new.step()
+        old.step()
+        assert np.array_equal(new.states[0], old.states[0])
+        assert np.array_equal(new.heats[0], old.heats[0])
+
+
+def test_head_opens_only_after_trigger_heat():
+    params = SimParameters(sprinkler_active=True, shutter_active=False,
+                           sprinkler_activation_heat=3.0)
+    b = _sprinkler_building([(7, 7)], ignition=(0, 0))
+    e = CAEngine(b, params, seed=0)
+    e.heats[0][8, 7] = 2.9          # inside coverage, below trigger
+    e._update_sprinklers()
+    assert not e._head_open[0][0]
+    assert e.heats[0][8, 7] == 2.9  # a closed head does not cool
+    e.heats[0][8, 8] = 3.0          # reaches trigger inside coverage
+    e._update_sprinklers()
+    assert e._head_open[0][0]
+    assert e.heats[0][8, 7] == pytest.approx(2.9 - params.sprinkler_cooling)
+
+
+def test_open_head_protects_its_coverage_not_only_its_own_cell():
+    # Fire starts at the left end of a 5-cell-wide TEXTILE corridor; one head sits
+    # mid-corridor and its 2.3-cell coverage spans the full width. Cells around
+    # the head (not just the head cell) must catch fire far less often with
+    # sprinklers on, and the fire must be held back from the far end.
+    from firewatch.engine.ensemble import EnsembleRunner
+
+    def build():
+        return _sprinkler_building([(10, 2)], nx=21, ny=5, ignition=(0, 2))
+
+    def reach(params, ticks):
+        return EnsembleRunner(build(), params, n_runs=30, base_seed=1).run(
+            max_ticks=ticks).probability_maps[0]
+
+    on_params = SimParameters(shutter_active=False)
+    off_params = SimParameters(sprinkler_active=False, shutter_active=False)
+    p_on, p_off = reach(on_params, 30), reach(off_params, 30)
+    ring = [(9, 2), (11, 2), (10, 1), (10, 3), (12, 2), (10, 0), (10, 4)]
+    assert np.mean([p_on[c] for c in ring]) < 0.5 * np.mean([p_off[c] for c in ring])
+
+    p_on, p_off = reach(on_params, 60), reach(off_params, 60)
+    assert p_on[16:, :].mean() < 0.5 * p_off[16:, :].mean()
