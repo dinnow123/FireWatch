@@ -90,6 +90,7 @@ def render_report(
     holdout_m2: dict[str, float],
     radius_m: float,
     floor_idx: int = 0,
+    ai_curves: bool = False,
 ) -> None:
     """Write the report PNG to ``path``.
 
@@ -131,7 +132,7 @@ def render_report(
     ax.plot(ks, np.array(result.greedy_curve) * area, "o-", color="#1f77ff", label=t["o"])
     ax.axhline(result.no_sprinklers.expected_burned * area, ls="--", color="#e23030",
                label=t["none"])
-    ax.set_title(t["curve"], fontsize=11)
+    ax.set_title(t["curve"] + (" — AI" if ai_curves else ""), fontsize=11)
     ax.set_xlabel(t["heads"])
     ax.set_ylabel(t["area"])
     ax.set_xticks(ks)

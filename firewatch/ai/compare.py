@@ -26,18 +26,18 @@ from firewatch.importers.synthetic_scan import demo_factory_scan
 from firewatch.optimize.sprinkler import Scenarios, optimize_sprinklers, sample_ignitions, score_layout
 
 _T = {
-    "en": dict(ca="Simulation (CA, 32 runs)", ai="AI prediction", diff="|AI − simulation|",
+    "en": dict(ca="Simulation (CA, 32 runs)", ai="AI prediction", diff="|AI - simulation|",
                none="no sprinklers", u="uniform", co="optimized\n(simulation)",
                ao="optimized\n(AI)", hold="Validation on unseen fires ({k} heads)",
                area="expected burned area (m$^2$)", speed="Time to score one scenario",
-               sec="seconds (log scale)", sim="simulation\n(3 runs)", aim="AI",
+               sec="time per scenario (log scale)", sim="simulation\n(3 runs)", aim="AI",
                title="FireWatch AI surrogate vs simulation — unseen building",
                prob="burn probability"),
-    "ko": dict(ca="시뮬레이션 정답 (CA 32회)", ai="AI 예측", diff="|AI − 시뮬레이션|",
+    "ko": dict(ca="시뮬레이션 정답 (CA 32회)", ai="AI 예측", diff="|AI - 시뮬레이션|",
                none="설비 없음", u="균등 배치", co="최적 배치\n(시뮬레이션 탐색)",
                ao="최적 배치\n(AI 탐색)", hold="처음 보는 화재로 검증 (헤드 {k}개)",
                area="예상 피해 면적 (m$^2$)", speed="시나리오 1건 평가 시간",
-               sec="초 (로그 눈금)", sim="시뮬레이션\n(3회)", aim="AI",
+               sec="1건 평가 시간 (로그 눈금)", sim="시뮬레이션\n(3회)", aim="AI",
                title="FireWatch AI 대리모델 vs 시뮬레이션 — 학습에 없던 건물",
                prob="연소 확률"),
 }
@@ -163,7 +163,7 @@ def _render(path, building, grid, surr, example, hold_m2, t_ca, t_ai, k):
         ax.set_xlim(ox + cs, ox + (floor.nx - 3) * cs)
         ax.set_ylim(oy + cs, oy + (floor.ny - 1) * cs)
         if col < 2:
-            fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02).set_label(t["prob"] if col else "")
+            fig.colorbar(im, ax=ax, fraction=0.03, pad=0.02)
 
     ax = fig.add_subplot(gs[1, :2])
     keys = ["none", "u", "co", "ao"]
@@ -179,6 +179,9 @@ def _render(path, building, grid, surr, example, hold_m2, t_ca, t_ai, k):
     ax = fig.add_subplot(gs[1, 2])
     bars = ax.bar([t["sim"], t["aim"]], [t_ca, t_ai], color=["#8c8c8c", "#1f77ff"])
     ax.set_yscale("log")
+    from matplotlib.ticker import FuncFormatter, NullFormatter
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v * 1000:g} ms"))
+    ax.yaxis.set_minor_formatter(NullFormatter())
     for bar, v in zip(bars, [t_ca, t_ai]):
         ax.text(bar.get_x() + bar.get_width() / 2, v, f"{v * 1000:.1f} ms", ha="center", va="bottom")
     ax.text(0.97, 0.95, f"×{t_ca / t_ai:.0f}", transform=ax.transAxes, ha="right", va="top",

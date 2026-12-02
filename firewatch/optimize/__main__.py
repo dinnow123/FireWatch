@@ -49,7 +49,34 @@ def _args(argv=None):
     p.add_argument("--workers", type=int, default=None, help="worker processes (default: up to 4)")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--out", default="sprinkler_report.png", help="report PNG path")
+    p.add_argument("--ai", nargs="?", const="default", metavar="MODEL",
+                   help="search with the AI surrogate (single storey, 0.5 m cells, needs torch); "
+                        "the result is still validated with the simulation")
     return p.parse_args(argv)
+
+
+def _ai_search(a, building, grid, train, params, off):
+    """Greedy search scored by the surrogate; maps and scores re-computed with the CA."""
+    from firewatch.ai.surrogate import DEFAULT_MODEL, Surrogate, optimize_with_surrogate
+    from firewatch.optimize.sprinkler import OptimizationResult, uniform_layout
+
+    surr = Surrogate(DEFAULT_MODEL if a.ai == "default" else a.ai)
+    if building.num_floors != 1 or abs(surr.meta["cell"] - a.cell) > 1e-9 or abs(a.radius - 2.3) > 1e-9:
+        raise SystemExit(f"--ai needs a single-storey scan, --cell {surr.meta['cell']} and --radius 2.3 "
+                         "(what the model was trained on)")
+    heads, curve = optimize_with_surrogate(surr, building, grid, a.budget, train.ignitions,
+                                           progress=lambda m: print("  " + m))
+    cands = candidate_heads(building)
+    uniform_curve = list(surr.expected_burned(
+        building, grid, [uniform_layout(building, k, cands) for k in range(1, a.budget + 1)],
+        train.ignitions))
+    return OptimizationResult(
+        optimized=score_layout(building, heads, train, params, keep_maps=True),
+        uniform=score_layout(building, uniform_layout(building, a.budget, cands), train, params,
+                             keep_maps=True),
+        no_sprinklers=score_layout(building, [], train, off, keep_maps=True),
+        greedy_curve=curve, uniform_curve=uniform_curve, candidates=cands,
+    )
 
 
 def main(argv=None) -> int:
@@ -74,8 +101,13 @@ def main(argv=None) -> int:
     print(f"후보 위치 {len(candidate_heads(building))}곳, 학습 시나리오 {a.ignitions}×{a.runs}, "
           f"검증 시나리오 {a.holdout}×{a.runs}")
 
-    result = optimize_sprinklers(building, a.budget, train, params, prescreen=a.prescreen,
-                                 workers=a.workers, progress=lambda m: print("  " + m))
+    t_search = time.perf_counter()
+    if a.ai:
+        result = _ai_search(a, building, grid, train, params, off)
+    else:
+        result = optimize_sprinklers(building, a.budget, train, params, prescreen=a.prescreen,
+                                     workers=a.workers, progress=lambda m: print("  " + m))
+    print(f"  탐색 {'(AI) ' if a.ai else ''}{time.perf_counter() - t_search:.0f}초")
     holdout = {
         "none": score_layout(building, [], hold, off).expected_burned * area,
         "uniform": score_layout(building, result.uniform.heads, hold, params).expected_burned * area,
@@ -83,7 +115,7 @@ def main(argv=None) -> int:
     }
 
     out = Path(a.out)
-    render_report(str(out), building, grid, result, holdout, a.radius)
+    render_report(str(out), building, grid, result, holdout, a.radius, ai_curves=bool(a.ai))
     with open(out.with_suffix(".csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["head", "floor", "x_m", "y_m"])
