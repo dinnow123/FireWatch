@@ -5,8 +5,11 @@ Examples::
     # Built-in synthetic workshop scan (no scanner needed)
     python -m firewatch.optimize --demo --budget 8
 
-    # Your own scan (PLY / XYZ / CSV / NPY, metres, z up); storey floors at 0 m and 3.5 m
+    # Your own scan (PLY / XYZ / CSV / NPY, metres); storey floors at 0 m and 3.5 m
     python -m firewatch.optimize --scan it_building.ply --floors 0,3.5 --budget 10
+
+    # Phone scan apps often export with y as the vertical axis
+    python -m firewatch.optimize --scan room.ply --up y --budget 6
 
 Writes a PNG report and a CSV of head positions (scan coordinates, metres).
 """
@@ -16,6 +19,8 @@ import argparse
 import csv
 import time
 from pathlib import Path
+
+import numpy as np
 
 from firewatch.domain import SimParameters
 from firewatch.importers.pointcloud import load_points, points_to_building
@@ -37,6 +42,8 @@ def _args(argv=None):
     src.add_argument("--scan", help="point cloud file (.ply/.xyz/.txt/.csv/.npy), metres, z up")
     src.add_argument("--demo", action="store_true", help="use the built-in synthetic workshop scan")
     p.add_argument("--floors", help="storey floor heights in metres, e.g. 0,3.5 (default: estimate)")
+    p.add_argument("--up", choices=("z", "y"), default="z",
+                   help="vertical axis of the scan file (many phone apps export y-up)")
     p.add_argument("--cell", type=float, default=0.5, help="CA cell size in metres (default 0.5)")
     p.add_argument("--budget", type=int, default=8, help="number of sprinkler heads to place")
     p.add_argument("--radius", type=float, default=2.3,
@@ -83,6 +90,8 @@ def main(argv=None) -> int:
     a = _args(argv)
     t0 = time.perf_counter()
     points = demo_factory_scan() if a.demo else load_points(a.scan)
+    if a.up == "y":                       # y-up (x, y, z) -> z-up (x, -z, y), right-handed
+        points = np.stack([points[:, 0], -points[:, 2], points[:, 1]], axis=1)
     floors = [float(v) for v in a.floors.split(",")] if a.floors else ([0.0] if a.demo else None)
     building, grid = points_to_building(points, floor_z=floors, cell_size=a.cell)
     area = a.cell ** 2
