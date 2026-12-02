@@ -91,6 +91,60 @@ def demo_factory_boxes() -> list[Box]:
     return boxes
 
 
+def random_factory_boxes(rng: np.random.Generator, w: float = 30.0, d: float = 16.0,
+                         h: float = 4.0) -> list[Box]:
+    """A random single-storey workshop on a fixed ``w`` × ``d`` footprint.
+
+    Same vocabulary as ``demo_factory_boxes`` (offices, partitions with doors,
+    rack rows, low machines) but with random positions, sizes and door
+    placements. Used to train AI surrogates on many layouts the demo building
+    is *not* one of.
+    """
+    def door(lo: float, hi: float) -> tuple[float, float]:
+        width = rng.uniform(1.2, 2.5)
+        start = rng.uniform(lo + 0.5, max(lo + 0.6, hi - width - 0.5))
+        return (start, start + width)
+
+    boxes: list[Box] = [
+        (0, 0, -0.2, w, d, 0.0), (0, 0, h, w, d, h + 0.2),
+        (0, 0, 0, w, 0.25, h), (0, d - 0.25, 0, w, d, h),
+        (0, 0, 0, 0.25, d, h), (w - 0.25, 0, 0, w, d, h),
+    ]
+    # Office block on the west side (sometimes absent), split into 1-3 rooms.
+    office = rng.uniform(5.0, 10.0) if rng.random() < 0.85 else 0.0
+    if office:
+        boxes += _wall_x(office, 0.25, d - 0.25,
+                         doors=[door(0.25, d / 2), door(d / 2, d - 0.25)][: rng.integers(1, 3)])
+        cuts = sorted(rng.uniform(3.0, d - 3.0, size=rng.integers(0, 3)))
+        for y in cuts:
+            boxes += _wall_y(float(y), 0.25, office, doors=[door(0.25, office)])
+    # One or two hall partitions with a door or a wide opening.
+    x = office + 0.25
+    for _ in range(rng.integers(1, 3)):
+        x = rng.uniform(x + 5.0, x + 12.0)
+        if x > w - 5.0:
+            break
+        if rng.random() < 0.5:
+            boxes += _wall_x(float(x), 0.25, d - 0.25, doors=[door(0.25, d - 0.25)])
+        else:                                   # partial wall: wide opening at one end
+            gap = rng.uniform(3.0, 7.0)
+            y0, y1 = (0.25, d - 0.25 - gap) if rng.random() < 0.5 else (0.25 + gap, d - 0.25)
+            boxes += _wall_x(float(x), y0, y1)
+    # Rack rows (tall contents) and machines (low) in the hall.
+    for _ in range(rng.integers(0, 6)):
+        rx = rng.uniform(office + 1.0, w - 4.0)
+        ry = rng.uniform(1.0, d - 2.0)
+        length = rng.uniform(3.0, min(10.0, w - 1.0 - rx))
+        if rng.random() < 0.5:
+            boxes.append((rx, ry, 0.0, rx + length, ry + 1.0, rng.uniform(2.0, 3.0)))
+        else:
+            boxes.append((rx, ry, 0.0, rx + 1.0, min(d - 0.5, ry + length / 2), rng.uniform(2.0, 3.0)))
+    for _ in range(rng.integers(0, 6)):
+        mx, my = rng.uniform(office + 1.0, w - 3.0), rng.uniform(1.0, d - 3.0)
+        boxes.append((mx, my, 0.0, mx + rng.uniform(1.0, 2.5), my + rng.uniform(1.0, 2.5), 1.0))
+    return boxes
+
+
 def demo_factory_scan(density: float = 50.0, noise: float = 0.02, seed: int = 0) -> np.ndarray:
     """Point cloud of ``demo_factory_boxes`` (single storey, floor at z = 0)."""
     return sample_boxes(demo_factory_boxes(), density=density, noise=noise, seed=seed)

@@ -1,0 +1,5 @@
+# Optional: AI surrogate (firewatch.ai). The desktop app does not need it.
+#   pip install -r requirements.txt -r requirements-ai.txt
+# CPU-only wheels are enough (training ~10 min, inference ~3 ms per scenario):
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.2
